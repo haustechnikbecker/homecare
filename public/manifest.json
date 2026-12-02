@@ -1,0 +1,12 @@
+{
+  "name": "HomeCare – Haus & Garten",
+  "short_name": "HomeCare",
+  "description": "Euer gemeinsamer Aufgaben- und Wartungsplaner für Zuhause.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#f6f7f9",
+  "orientation": "portrait",
+  "icons": []
+}
