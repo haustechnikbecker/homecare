@@ -7,6 +7,7 @@ Eine moderne Next.js-Web-App/PWA zur gemeinsamen Verwaltung wiederkehrender Aufg
 - Supabase-Anmeldung mit E-Mail und Passwort
 - Haushalt erstellen und per persönlich erzeugtem Einladungslink teilen
 - Gemeinsame Aufgabenverwaltung über Supabase
+- Aufgaben aus der aktiven Liste entfernen (Archivierung mit Erhalt der Erledigungshistorie)
 - Wiederholungen in Tagen, Wochen, Monaten, Quartalen und Jahren
 - Nächste Fälligkeit ab tatsächlicher Erledigung oder im festen Kalender-Rhythmus
 - Erledigungshistorie mit Benutzer- und Zeitstempel
@@ -66,10 +67,6 @@ Vercel baut die App bei jedem Push auf den verbundenen GitHub-Branch erneut.
 
 Der Link ist 14 Tage gültig.
 
-## Noch nicht enthalten
-
-Echte Push-Erinnerungen für iOS/Android sind noch nicht aktiviert. Dafür fehlen noch Service Worker/Push-Subscription-Registrierung, VAPID-Schlüssel und ein serverseitiger geplanter Versand (Cron). Der Benachrichtigungsbutton zeigt deshalb derzeit bewusst an, dass dieser Schritt noch aussteht.
-
 ## Sicherheit und Grenzen
 
 - Haushaltsdaten werden über Row Level Security geschützt.
@@ -77,3 +74,41 @@ Echte Push-Erinnerungen für iOS/Android sind noch nicht aktiviert. Dafür fehle
 - Browsercode verwendet ausschließlich den Publishable Key.
 - Der Supabase Secret-/Service-Role-Key gehört niemals in das Frontend.
 - Ein erfolgreicher Produktionsbuild wurde in dieser Umgebung noch nicht verifiziert.
+
+
+## Web-Push-Erinnerungen
+
+Echte Web-Push-Erinnerungen sind jetzt in der App vorbereitet:
+- Die Glocke fordert die Benachrichtigungsberechtigung an und registriert dieses Gerät.
+- iPhone/iPad: HomeCare muss zuerst über Safari → Teilen → Zum Home-Bildschirm zur Home-Screen-Web-App hinzugefügt und von dort gestartet werden. Erst dann darf iOS die Push-Berechtigung erfragen.
+- Der Service Worker unter `public/sw.js` zeigt eingehende Meldungen an.
+- `/api/cron/push` sendet Erinnerungen an alle registrierten Geräte der zuständigen Haushaltsmitglieder.
+- Erinnerungsrhythmus: am Fälligkeitstag, zwei Tage danach, danach alle drei Tage, bis die Aufgabe erledigt und neu terminiert wurde.
+- Vercel Hobby führt den täglichen Cron nur einmal pro Tag und mit einer Zeitabweichung aus. Der Zeitplan `0 7 * * *` entspricht in Frankreich ungefähr 08:00 Uhr im Winter und 09:00 Uhr im Sommer; die tatsächliche Ausführung kann bis zu 59 Minuten abweichen.
+
+### Supabase-Migration
+
+Nach `schema.sql` und `invitations.sql` zusätzlich `supabase/push-reminders.sql` im Supabase SQL Editor ausführen.
+
+### Vercel-Umgebungsvariablen
+
+Für **Production** (und bei Bedarf Preview/Development) setzen:
+
+| Name | Typ | Wert |
+|---|---|---|
+| `NEXT_PUBLIC_VAPID_PUBLIC_KEY` | Config | öffentliche VAPID-Schlüsseldatei |
+| `VAPID_PRIVATE_KEY` | Secret | privater VAPID-Schlüssel |
+| `VAPID_SUBJECT` | Secret | `mailto:` plus eigene E-Mail-Adresse |
+| `SUPABASE_URL` | Secret | dieselbe Projekt-URL wie `NEXT_PUBLIC_SUPABASE_URL` |
+| `SUPABASE_SECRET_KEY` | Secret | Supabase `sb_secret_...`-Schlüssel; niemals im Browser oder GitHub |
+| `CRON_SECRET` | Secret | langer zufälliger Schutzschlüssel für den täglichen Cron-Endpunkt |
+
+Die bereits vorhandenen Variablen `NEXT_PUBLIC_SUPABASE_URL` und `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` bleiben bestehen.
+
+### Hinweis zum Test
+
+Nach dem Aktivieren der Glocke sendet HomeCare einen echten Test-Push. Dafür müssen die fünf serverseitigen Variablen oben bereits in Vercel gespeichert und deployed sein.
+
+### Aufgaben löschen
+
+In der Aufgabenliste die jeweilige Aufgabe über das Drei-Punkte-Menü öffnen und im Bearbeitungsdialog **Aufgabe löschen** wählen. Nach einer Sicherheitsabfrage wird sie aus den aktiven Aufgaben entfernt. Bereits gespeicherte Erledigungen bleiben im Verlauf erhalten. Dafür wird das vorhandene Feld `tasks.is_archived` verwendet; eine zusätzliche SQL-Migration ist nicht erforderlich.

@@ -5,7 +5,7 @@ import {
   Bell, CalendarDays, Check, ChevronDown, Clock3, Home, Leaf, Plus, Search,
   SlidersHorizontal, Sparkles, Wrench, Waves, CarFront, Brush, Users, X,
   MoreHorizontal, CalendarCheck, LogOut, Mail, Copy, ShieldCheck,
-  LoaderCircle, LockKeyhole, RefreshCw
+  LoaderCircle, LockKeyhole, RefreshCw, Trash2
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase';
 
@@ -74,6 +74,15 @@ function getErrorMessage(error: any) {
   return error?.message || error?.error_description || 'Es ist ein unbekannter Fehler aufgetreten.';
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - base64String.length % 4) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const output = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) output[i] = rawData.charCodeAt(i);
+  return output;
+}
+
 export default function HomePage() {
   const [supabase] = useState(() => createClient());
   const [session, setSession] = useState<any>(null);
@@ -106,6 +115,8 @@ export default function HomePage() {
   const [menu, setMenu] = useState(false);
   const [busyTask, setBusyTask] = useState<string | null>(null);
   const [pendingInvite, setPendingInvite] = useState<string | null>(null);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
 
   const userName = session?.user?.user_metadata?.full_name || session?.user?.email?.split('@')[0] || 'Willkommen';
   const userInitial = String(userName).trim().charAt(0).toUpperCase() || 'H';
@@ -210,6 +221,20 @@ export default function HomePage() {
     loadHousehold(session);
   }, [authReady, session, loadHousehold]);
 
+  useEffect(() => {
+    if (!session || typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+      setPushEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    navigator.serviceWorker.getRegistration('/').then(async (registration) => {
+      if (!registration) return;
+      const existing = await registration.pushManager.getSubscription();
+      if (!cancelled) setPushEnabled(Boolean(existing));
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [session?.user?.id]);
+
   const today = localDay();
   const overdue = tasks.filter(t => t.nextDue < today);
   const due = tasks.filter(t => t.nextDue <= today);
@@ -290,6 +315,26 @@ export default function HomePage() {
     setBusyTask(null);
   }
 
+  async function deleteTask(task: Task) {
+    if (!supabase || !householdId) return;
+    setBusyTask(task.id);
+    // Soft-delete: remove the task from active lists while preserving its completion history.
+    const { error } = await supabase.from('tasks')
+      .update({ is_archived: true })
+      .eq('id', task.id)
+      .eq('household_id', householdId);
+    if (error) {
+      notify(`Aufgabe konnte nicht gelöscht werden: ${getErrorMessage(error)}`);
+      setBusyTask(null);
+      return;
+    }
+    setModal(false);
+    setEditing(null);
+    await refreshData(householdId);
+    notify(`„${task.title}“ wurde aus den aktiven Aufgaben entfernt. Der Verlauf bleibt erhalten.`);
+    setBusyTask(null);
+  }
+
   async function createInvite(event: FormEvent) {
     event.preventDefault();
     if (!supabase || !householdId) return;
@@ -306,6 +351,74 @@ export default function HomePage() {
     if (!supabase) return;
     await supabase.auth.signOut();
     setSession(null); setMenu(false); notify('Du wurdest abgemeldet.');
+  }
+
+  async function enablePush() {
+    if (!supabase || !session) return;
+    if (pushBusy) return;
+    setPushBusy(true);
+    try {
+      const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches
+        || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+      if (isIOS && !isStandalone) {
+        notify('Bitte HomeCare zuerst über Safari → Teilen → Zum Home-Bildschirm hinzufügen und dann über das HomeCare-Symbol öffnen.');
+        return;
+      }
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        notify('Dieser Browser unterstützt keine Web-Push-Mitteilungen. Bitte Safari auf dem iPhone oder einen aktuellen Chrome-/Edge-Browser verwenden.');
+        return;
+      }
+      const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+      if (!vapidPublicKey) {
+        notify('Die Push-Funktion ist noch nicht vollständig konfiguriert. Der VAPID-Public-Key fehlt in Vercel.');
+        return;
+      }
+
+      // iOS requires the permission prompt to follow a direct user gesture.
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        notify(permission === 'denied'
+          ? 'Benachrichtigungen sind blockiert. Bitte in den iPhone-Einstellungen für HomeCare erlauben.'
+          : 'Benachrichtigungen wurden noch nicht freigegeben.');
+        return;
+      }
+
+      const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      await navigator.serviceWorker.ready;
+      let pushSubscription = await registration.pushManager.getSubscription();
+      if (!pushSubscription) {
+        pushSubscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey) as BufferSource,
+        });
+      }
+
+      const { error: saveError } = await supabase.from('push_subscriptions').upsert({
+        user_id: session.user.id,
+        endpoint: pushSubscription.endpoint,
+        subscription: pushSubscription.toJSON(),
+      }, { onConflict: 'endpoint' });
+      if (saveError) throw saveError;
+      setPushEnabled(true);
+
+      const { data: sessionData } = await supabase.auth.getSession();
+      const response = await fetch('/api/push/test', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionData.session?.access_token || session.access_token}` },
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        notify(`Gerät registriert, aber Test-Push fehlgeschlagen: ${result.error || 'Unbekannter Fehler'}`);
+      } else {
+        notify('Push ist aktiviert! Eine Testbenachrichtigung wurde gesendet.');
+      }
+    } catch (error: any) {
+      console.error('HomeCare push setup failed:', error);
+      notify(`Push konnte nicht aktiviert werden: ${getErrorMessage(error)}`);
+    } finally {
+      setPushBusy(false);
+    }
   }
 
   if (!authReady) return <div className="screen-state"><div className="loading-mark"><Home/></div><b>HomeCare wird geladen …</b></div>;
@@ -356,7 +469,7 @@ export default function HomePage() {
       </div>
     </aside>
     <section className="main-area">
-      <header className="topbar"><div className="breadcrumb">{householdName} <span>/</span> {view}</div><div className="top-actions"><span className="sync-state"><i className="online-dot"/> Cloud synchronisiert</span><button className="icon-btn" aria-label="Benachrichtigungen" onClick={() => notify('Push-Erinnerungen richten wir im nächsten Schritt ein.')}><Bell size={19}/></button><div className="top-avatar">{userInitial}</div></div></header>
+      <header className="topbar"><div className="breadcrumb">{householdName} <span>/</span> {view}</div><div className="top-actions"><span className="sync-state"><i className="online-dot"/> Cloud synchronisiert</span><button className={"icon-btn" + (pushEnabled ? " push-active" : "")} aria-label={pushEnabled ? "Push-Benachrichtigungen aktiviert" : "Push-Benachrichtigungen aktivieren"} title={pushEnabled ? "Push-Benachrichtigungen aktiviert" : "Push-Benachrichtigungen aktivieren"} onClick={() => void enablePush()} disabled={pushBusy}>{pushBusy ? <LoaderCircle className="spin" size={19}/> : <Bell size={19}/>}</button><div className="top-avatar">{userInitial}</div></div></header>
       <div className="content">
         <div className="welcome-row"><div><div className="eyebrow">{new Intl.DateTimeFormat('de-DE', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' }).format(new Date())}</div><h1>{view === 'Verlauf' ? 'Gut erledigt.' : view === 'Aufgaben' ? 'Alle Aufgaben' : `Hallo, ${userName} 👋`}</h1><p>{view === 'Verlauf' ? 'Hier findet ihr, was ihr bereits geschafft habt.' : view === 'Aufgaben' ? 'Alle wiederkehrenden Aufgaben an einem Ort.' : 'Was steht heute rund ums Haus an?'}</p></div><button className="primary-btn" onClick={() => {setEditing(null);setModal(true)}}><Plus size={18}/> Neue Aufgabe</button></div>
         {view !== 'Verlauf' && <div className="stats-grid"><div className="stat-card"><div className="stat-icon amber"><CalendarDays size={19}/></div><div><strong>{due.length}</strong><span>Heute fällig</span></div><small>inkl. überfälliger</small></div><div className="stat-card"><div className="stat-icon rose"><Clock3 size={19}/></div><div><strong>{overdue.length}</strong><span>Überfällig</span></div><small>bitte prüfen</small></div><div className="stat-card"><div className="stat-icon green"><Check size={19}/></div><div><strong>{history.length}</strong><span>Erledigt</span></div><small>letzte 100 Einträge</small></div><div className="stat-card"><div className="stat-icon violet"><Users size={19}/></div><div><strong>Gemeinsam</strong><span>Haushaltsbereich</span></div><small>mit Einladung teilbar</small></div></div>}
@@ -374,7 +487,7 @@ export default function HomePage() {
         <footer className="page-footer">HomeCare <span>·</span> Gemeinsam gut organisiert <span>·</span> Cloud-Synchronisierung aktiv</footer>
       </div>
     </section>
-    {modal && <TaskModal initial={editing} onClose={() => {setModal(false);setEditing(null)}} onSave={saveTask}/>}
+    {modal && <TaskModal initial={editing} onClose={() => {setModal(false);setEditing(null)}} onSave={saveTask} onDelete={deleteTask} deleting={Boolean(editing && busyTask === editing.id)}/>}
     {inviteModal && <div className="modal-backdrop" onMouseDown={e => {if(e.target === e.currentTarget) setInviteModal(false)}}><div className="modal"><div className="modal-head"><div><span className="eyebrow">GEMEINSAM ORGANISIERT</span><h2>Person einladen</h2></div><button className="icon-btn" onClick={() => setInviteModal(false)}><X size={19}/></button></div>
       {!inviteLink ? <form onSubmit={createInvite}><p className="modal-description">Erstelle einen persönlichen Einladungslink. Deine Frau muss sich mit genau dieser E-Mail-Adresse registrieren. Der Link ist 14 Tage gültig.</p><label>E-Mail-Adresse<input type="email" required placeholder="vivian@beispiel.de" value={inviteEmail} onChange={e => setInviteEmail(e.target.value)}/></label><div className="modal-actions"><button type="button" className="secondary-btn" onClick={() => setInviteModal(false)}>Abbrechen</button><button className="primary-btn" disabled={inviteBusy}>{inviteBusy ? <LoaderCircle className="spin" size={16}/> : <Mail size={16}/>} Einladungslink erstellen</button></div></form> : <div className="invite-success"><div className="success-icon"><Check/></div><h3>Einladung erstellt</h3><p>Schicke diesen Link an die eingeladene Person. Sie kann damit ein Konto erstellen und eurem Haushalt beitreten.</p><div className="invite-link">{inviteLink}</div><button className="primary-btn full-width" onClick={() => {navigator.clipboard.writeText(inviteLink);notify('Einladungslink kopiert.')}}><Copy size={16}/> Link kopieren</button><button className="secondary-btn full-width" onClick={() => {setInviteModal(false);setInviteLink('')}}>Fertig</button></div>}
     </div></div>}
@@ -391,7 +504,7 @@ function TaskRow({ task, onDone, onEdit, overdue, busy }: { task: Task; onDone: 
   return <div className="task-row"><button className="check-button" onClick={() => onDone(task)} disabled={busy} aria-label="Als erledigt markieren">{busy ? <LoaderCircle className="spin" size={14}/> : null}</button><div className={'task-category-icon ' + task.category.toLowerCase()}><I size={17}/></div><div className="task-info"><b>{task.title}</b><div className="task-meta"><span>{task.category}</span><i/><span>{labelInterval(task)}</span><i/><span>{task.assignee}</span></div></div><div className="task-due"><span className={overdue ? 'overdue-text' : ''}>{overdue ? 'Überfällig' : task.nextDue === localDay() ? 'Heute' : fmt(task.nextDue)}</span><small>{task.cadence === 'after' ? 'ab Erledigung' : 'fester Rhythmus'}</small></div><button className="row-more" onClick={onEdit} aria-label="Aufgabe bearbeiten"><MoreHorizontal size={19}/></button></div>;
 }
 
-function TaskModal({ initial, onClose, onSave }: { initial: Task | null; onClose: () => void; onSave: (t: Task) => void }) {
+function TaskModal({ initial, onClose, onSave, onDelete, deleting }: { initial: Task | null; onClose: () => void; onSave: (t: Task) => void; onDelete: (t: Task) => void; deleting?: boolean }) {
   const [title, setTitle] = useState(initial?.title || '');
   const [category, setCategory] = useState<Category>(initial?.category || 'Haus');
   const [interval, setInterval] = useState(initial?.interval || 1);
@@ -400,5 +513,5 @@ function TaskModal({ initial, onClose, onSave }: { initial: Task | null; onClose
   const [nextDue, setNextDue] = useState(initial?.nextDue || localDay());
   const [cadence, setCadence] = useState<Cadence>(initial?.cadence || 'after');
   const [description, setDescription] = useState(initial?.description || '');
-  return <div className="modal-backdrop" onMouseDown={e => {if(e.target === e.currentTarget) onClose()}}><div className="modal"><div className="modal-head"><div><span className="eyebrow">AUFGABENPLANER</span><h2>{initial ? 'Aufgabe bearbeiten' : 'Neue Aufgabe'}</h2></div><button className="icon-btn" onClick={onClose}><X size={19}/></button></div><form onSubmit={e => {e.preventDefault();if(!title.trim()) return;onSave({id: initial?.id || '', title: title.trim(), category, interval: Math.max(1, interval), unit, assignee, nextDue, cadence, description, lastDone: initial?.lastDone})}}><label>Aufgabenname<input required autoFocus placeholder="z. B. Poolfilter reinigen" value={title} onChange={e => setTitle(e.target.value)}/></label><div className="form-two"><label>Bereich<select value={category} onChange={e => setCategory(e.target.value as Category)}>{categoryList.map(c => <option key={c}>{c}</option>)}</select></label><label>Verantwortlich<select value={assignee} onChange={e => setAssignee(e.target.value as Assignee)}><option>Beide</option><option>Mathias</option><option>Vivian</option></select></label></div><label>Wiederholung</label><div className="repeat-fields"><input type="number" min="1" value={interval} onChange={e => setInterval(Number(e.target.value))}/><select value={unit} onChange={e => setUnit(e.target.value as Unit)}>{Object.entries(unitLabels).map(([v, label]) => <option key={v} value={v}>{label}</option>)}</select></div><label>Nächste Fälligkeit<input type="date" value={nextDue} onChange={e => setNextDue(e.target.value)}/></label><label>Berechnung des nächsten Termins<select value={cadence} onChange={e => setCadence(e.target.value as Cadence)}><option value="after">Intervall ab tatsächlicher Erledigung</option><option value="fixed">Fester Kalender-Rhythmus</option></select></label><label>Notiz <span className="optional">(optional)</span><textarea rows={3} placeholder="Was ist bei dieser Aufgabe zu beachten?" value={description} onChange={e => setDescription(e.target.value)}/></label><div className="modal-actions"><button type="button" className="secondary-btn" onClick={onClose}>Abbrechen</button><button className="primary-btn" type="submit"><Check size={17}/> Speichern</button></div></form></div></div>;
+  return <div className="modal-backdrop" onMouseDown={e => {if(e.target === e.currentTarget) onClose()}}><div className="modal"><div className="modal-head"><div><span className="eyebrow">AUFGABENPLANER</span><h2>{initial ? 'Aufgabe bearbeiten' : 'Neue Aufgabe'}</h2></div><button className="icon-btn" onClick={onClose}><X size={19}/></button></div><form onSubmit={e => {e.preventDefault();if(!title.trim()) return;onSave({id: initial?.id || '', title: title.trim(), category, interval: Math.max(1, interval), unit, assignee, nextDue, cadence, description, lastDone: initial?.lastDone})}}><label>Aufgabenname<input required autoFocus placeholder="z. B. Poolfilter reinigen" value={title} onChange={e => setTitle(e.target.value)}/></label><div className="form-two"><label>Bereich<select value={category} onChange={e => setCategory(e.target.value as Category)}>{categoryList.map(c => <option key={c}>{c}</option>)}</select></label><label>Verantwortlich<select value={assignee} onChange={e => setAssignee(e.target.value as Assignee)}><option>Beide</option><option>Mathias</option><option>Vivian</option></select></label></div><label>Wiederholung</label><div className="repeat-fields"><input type="number" min="1" value={interval} onChange={e => setInterval(Number(e.target.value))}/><select value={unit} onChange={e => setUnit(e.target.value as Unit)}>{Object.entries(unitLabels).map(([v, label]) => <option key={v} value={v}>{label}</option>)}</select></div><label>Nächste Fälligkeit<input type="date" value={nextDue} onChange={e => setNextDue(e.target.value)}/></label><label>Berechnung des nächsten Termins<select value={cadence} onChange={e => setCadence(e.target.value as Cadence)}><option value="after">Intervall ab tatsächlicher Erledigung</option><option value="fixed">Fester Kalender-Rhythmus</option></select></label><label>Notiz <span className="optional">(optional)</span><textarea rows={3} placeholder="Was ist bei dieser Aufgabe zu beachten?" value={description} onChange={e => setDescription(e.target.value)}/></label><div className={'modal-actions' + (initial ? ' modal-actions-edit' : '')}>{initial && <button type="button" className="danger-btn" disabled={deleting} onClick={() => { const confirmed = window.confirm(`Möchtest du „${initial.title}“ wirklich löschen? Die Aufgabe wird aus den aktiven Aufgaben entfernt. Die bisherige Erledigungshistorie bleibt erhalten.`); if (confirmed) onDelete(initial); }}><Trash2 size={15}/> {deleting ? 'Wird gelöscht …' : 'Aufgabe löschen'}</button>}<div className="modal-action-right"><button type="button" className="secondary-btn" onClick={onClose}>Abbrechen</button><button className="primary-btn" type="submit" disabled={deleting}><Check size={17}/> Speichern</button></div></div></form></div></div>;
 }
